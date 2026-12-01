@@ -1,6 +1,6 @@
-import type { GhosttyImportPreview, GlobalSettings } from '../../shared/global-settings-types'
-import type { TerminalColorOverrides } from '../../shared/terminal-color-overrides'
-import { HEX_COLOR_RE } from '../../shared/color-validation'
+import type { GlobalSettings } from '../../shared/settings/global-settings-types'
+import type { TerminalColorOverrides } from '../../shared/terminal-themes/terminal-color-overrides'
+import { HEX_COLOR_RE } from '../../shared/color/color-validation'
 import { parsePaddingValue, parseStrictInt } from './numeric-config-values'
 
 const PALETTE_INDEX_MAP: Record<number, keyof TerminalColorOverrides> = {
@@ -22,6 +22,10 @@ const PALETTE_INDEX_MAP: Record<number, keyof TerminalColorOverrides> = {
   15: 'brightWhite'
 }
 
+// Mirrors Ghostty's std.fmt.parseInt(u8, s, 0): optional sign, decimal or 0x/0o/0b, `_` only between digits.
+const PALETTE_INDEX_RE =
+  /^([+-]?)(\d(?:[\d_]*\d)?|0x[\da-f](?:[\da-f_]*[\da-f])?|0o[0-7](?:[0-7_]*[0-7])?|0b[01](?:[01_]*[01])?)$/i
+
 type FieldAssignment = { key: keyof GlobalSettings; value: unknown }
 
 // Accepts `background-blur` (bool, radius, macos-glass-*) and its legacy `background-blur-radius` spelling.
@@ -31,6 +35,12 @@ function mapGhosttyBackgroundBlur(v: string): FieldAssignment | null {
     return { key: 'windowMaterial', value: 'blur' }
   }
   return radius === 0 ? { key: 'windowMaterial', value: 'translucent' } : null
+}
+
+// Repeated font-family is a fallback list whose first entry is primary; `""` resets the list.
+function activeGhosttyFontFamilies(rawValue: string | string[]): string[] {
+  const entries = Array.isArray(rawValue) ? rawValue : [rawValue]
+  return entries.slice(entries.findLastIndex((entry) => entry.trim().length === 0) + 1)
 }
 
 type FieldResult =
@@ -124,8 +134,13 @@ export function mapGhosttyToOrca(
         }
         const idxStr = entry.slice(0, eqIdx).trim()
         const color = entry.slice(eqIdx + 1).trim()
-        const index = Number.parseInt(idxStr, 10)
-        if (Number.isNaN(index) || !HEX_COLOR_RE.test(color)) {
+        const indexMatch = PALETTE_INDEX_RE.exec(idxStr)
+        if (!indexMatch || !HEX_COLOR_RE.test(color)) {
+          continue
+        }
+        const index = Number(indexMatch[2].replaceAll('_', ''))
+        // u8 parsing rejects every negative value except zero.
+        if (indexMatch[1] === '-' && index !== 0) {
           continue
         }
         const mapped = PALETTE_INDEX_MAP[index]
@@ -214,11 +229,9 @@ export function mapGhosttyToOrca(
       return { key: 'terminalCursorOpacity', value: num }
     },
 
-    'font-family': (v) => {
-      if (typeof v !== 'string' || v.trim().length === 0) {
-        return null
-      }
-      return { key: 'terminalFontFamily', value: v }
+    'font-family': (_v, rawValue) => {
+      const primary = activeGhosttyFontFamilies(rawValue)[0]
+      return primary ? { key: 'terminalFontFamily', value: primary } : null
     },
 
     'font-size': (v) => {
@@ -306,6 +319,11 @@ export function mapGhosttyToOrca(
       unsupportedKeys.push(`${key} (radius value not preserved)`)
     }
 
+    // Orca stores one terminal font, so Ghostty's fallback fonts are dropped.
+    if (key === 'font-family' && activeGhosttyFontFamilies(rawValue).length > 1) {
+      unsupportedKeys.push(`${key} (fallback fonts not preserved)`)
+    }
+
     if (Array.isArray(result)) {
       for (const entry of result) {
         // Why: TypeScript's strict assignment checking for Partial<T>[K] requires
@@ -325,5 +343,3 @@ export function mapGhosttyToOrca(
 
   return { diff, unsupportedKeys }
 }
-
-export type { GhosttyImportPreview }

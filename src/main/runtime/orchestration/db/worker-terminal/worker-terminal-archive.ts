@@ -1,13 +1,13 @@
-import {
-  USER_KEPT_WORKER_TERMINAL_SQL,
-  type WorkerTerminalArchiveKind,
-  type WorkerTerminalResourceRow,
-  type WorkerTerminalArchiveRow,
-  type WorkerTerminalArchiveStatus,
-  type WorkerTerminalRetainedReason
-} from '../../worker-terminal-ownership'
+import type {
+  WorkerTerminalArchiveKind,
+  WorkerTerminalResourceRow,
+  WorkerTerminalArchiveRow,
+  WorkerTerminalArchiveStatus,
+  WorkerTerminalRetainedReason
+} from '../../terminal-authority/release/worker-terminal-ownership'
 import { OrchestrationError } from '../../orchestration-error'
 import type { OrchestrationDb } from '../orchestration-db'
+import { retainTerminalResourceInTransaction } from './worker-terminal-retain'
 
 export function storeWorkerTerminalArchive(
   this: OrchestrationDb,
@@ -28,7 +28,7 @@ export function storeWorkerTerminalArchive(
     .run(params.dispatchId, params.resourceId, params.kind, params.content)
 }
 
-/** Stop closes the terminal; keep its output so a later release has an archive to settle with. */
+/** Stop closes the terminal; record where its output lives so a later release has a reference to settle with. */
 export function storeWorkerTerminalArchiveBeforeStop(
   this: OrchestrationDb,
   params: {
@@ -37,7 +37,7 @@ export function storeWorkerTerminalArchiveBeforeStop(
     kind: WorkerTerminalArchiveKind
     content: string
     archiveSource: 'transcript' | 'terminal'
-    archiveStatus: Extract<WorkerTerminalArchiveStatus, 'captured' | 'empty'>
+    archiveStatus: WorkerTerminalArchiveStatus
   }
 ): void {
   this.db.exec('BEGIN IMMEDIATE')
@@ -68,7 +68,7 @@ export function commitWorkerTerminalArchiveForRelease(
     kind?: WorkerTerminalArchiveKind
     content?: string
     archiveSource: 'transcript' | 'terminal'
-    archiveStatus: Extract<WorkerTerminalArchiveStatus, 'captured' | 'empty'>
+    archiveStatus: WorkerTerminalArchiveStatus
   }
 ): WorkerTerminalResourceRow {
   this.db.exec('BEGIN IMMEDIATE')
@@ -128,9 +128,18 @@ export function getWorkerTerminalArchive(
     .get(dispatchId) as WorkerTerminalArchiveRow | undefined
 }
 
+/** Existence only; rows written before references can still hold a saved copy until it is removed. */
+export function hasWorkerTerminalArchive(this: OrchestrationDb, dispatchId: string): boolean {
+  return Boolean(
+    this.db.prepare('SELECT 1 FROM worker_terminal_archives WHERE dispatch_id = ?').get(dispatchId)
+  )
+}
+
+/** `owner`, when given, fences the write to that dispatch's custody: a transferred row is left alone. */
 export function settleWorkerTerminalRelease(
   this: OrchestrationDb,
-  resourceId: string
+  resourceId: string,
+  owner?: string
 ): WorkerTerminalResourceRow {
   this.db
     .prepare(
@@ -138,75 +147,45 @@ export function settleWorkerTerminalRelease(
        SET release_state = 'released', ownership_state = 'released',
            release_completed_at = datetime('now'), release_error = NULL,
            updated_at = datetime('now')
-       WHERE id = ? AND release_state IN ('requested', 'releasing', 'unknown')`
+       WHERE id = ? AND release_state IN ('requested', 'releasing', 'unknown')
+         AND (? IS NULL OR owner_dispatch_id = ?)`
     )
-    .run(resourceId)
+    .run(resourceId, owner ?? null, owner ?? null)
   return this.getWorkerTerminalResource(resourceId) as WorkerTerminalResourceRow
 }
 
 export function markWorkerTerminalReleaseUnknown(
   this: OrchestrationDb,
   resourceId: string,
-  reason: string
+  reason: string,
+  owner?: string
 ): WorkerTerminalResourceRow {
   this.db
     .prepare(
       `UPDATE worker_terminal_resources
        SET release_state = 'unknown', release_error = ?, updated_at = datetime('now')
-       WHERE id = ? AND release_state IN ('requested', 'releasing')`
+       WHERE id = ? AND release_state IN ('requested', 'releasing')
+         AND (? IS NULL OR owner_dispatch_id = ?)`
     )
-    .run(reason, resourceId)
+    .run(reason, resourceId, owner ?? null, owner ?? null)
   return this.getWorkerTerminalResource(resourceId) as WorkerTerminalResourceRow
 }
 
 export function revertWorkerTerminalReleaseToRetained(
   this: OrchestrationDb,
   resourceId: string,
-  reason: WorkerTerminalRetainedReason
+  reason: WorkerTerminalRetainedReason,
+  owner?: string
 ): WorkerTerminalResourceRow {
   this.db
     .prepare(
       `UPDATE worker_terminal_resources
        SET release_state = 'retained', retained_reason = ?, updated_at = datetime('now')
-       WHERE id = ? AND release_state IN ('requested', 'releasing')`
+       WHERE id = ? AND release_state IN ('requested', 'releasing')
+         AND (? IS NULL OR owner_dispatch_id = ?)`
     )
-    .run(reason, resourceId)
+    .run(reason, resourceId, owner ?? null, owner ?? null)
   return this.getWorkerTerminalResource(resourceId) as WorkerTerminalResourceRow
-}
-
-/** Caller owns the transaction; retain must preserve committed release state and its output archive. */
-export function retainTerminalResourceInTransaction(
-  database: OrchestrationDb,
-  resourceId: string,
-  dispatchId: string,
-  retainableSql = "release_state IN ('not_requested', 'retained', 'requested')",
-  reason: Extract<WorkerTerminalRetainedReason, 'user_requested' | 'user_kept'> = 'user_requested'
-): boolean {
-  const { changes } = database.db
-    .prepare(
-      `UPDATE worker_terminal_resources
-       SET retained_reason = CASE WHEN ${USER_KEPT_WORKER_TERMINAL_SQL} THEN retained_reason ELSE ? END,
-           release_state = 'retained', auto_release_at = NULL, updated_at = datetime('now')
-       WHERE id = ? AND ${retainableSql}`
-    )
-    .run(reason, resourceId)
-  if (changes > 0) {
-    // A stopped worker's terminal is closed; the archive taken before stop is its only output.
-    const dropped = database.db
-      .prepare(
-        `DELETE FROM worker_terminal_archives WHERE dispatch_id = ? AND NOT EXISTS (
-           SELECT 1 FROM worker_dispatches WHERE dispatch_id = ? AND state = 'stopped')`
-      )
-      .run(dispatchId, dispatchId)
-    if (dropped.changes > 0) {
-      database.db
-        .prepare(
-          'UPDATE worker_terminal_resources SET archive_source = NULL, archive_status = NULL WHERE id = ?'
-        )
-        .run(resourceId)
-    }
-  }
-  return changes > 0
 }
 
 type WorkerTerminalRetainResult =
@@ -284,6 +263,7 @@ export type WorkerTerminalArchiveMethods = {
   storeWorkerTerminalArchiveBeforeStop: typeof storeWorkerTerminalArchiveBeforeStop
   commitWorkerTerminalArchiveForRelease: typeof commitWorkerTerminalArchiveForRelease
   getWorkerTerminalArchive: typeof getWorkerTerminalArchive
+  hasWorkerTerminalArchive: typeof hasWorkerTerminalArchive
   settleWorkerTerminalRelease: typeof settleWorkerTerminalRelease
   markWorkerTerminalReleaseUnknown: typeof markWorkerTerminalReleaseUnknown
   revertWorkerTerminalReleaseToRetained: typeof revertWorkerTerminalReleaseToRetained
@@ -297,6 +277,7 @@ export function attachWorkerTerminalArchive(ctor: { prototype: object }): void {
     storeWorkerTerminalArchiveBeforeStop,
     commitWorkerTerminalArchiveForRelease,
     getWorkerTerminalArchive,
+    hasWorkerTerminalArchive,
     settleWorkerTerminalRelease,
     markWorkerTerminalReleaseUnknown,
     revertWorkerTerminalReleaseToRetained,
