@@ -1,17 +1,19 @@
 # Orca 自托管部署手册（Runbook）
 
 > 适用：把 `relay + auth` 双容器部署到一台 Linux 服务器，10 人团队手机远程访问电脑。
-> 全部命令在 **`deploy/` 目录**下执行。本文件与 `docker-compose.yml` / `init.sh` / `build.sh` 同源同版本（提交 `c274069c07`，relay 上游 v1.4.246 + 2118 提交）。
+> 全部命令在 **`deploy/` 目录**下执行。本文件与 `docker-compose.yml` / `init.sh` / `build.sh` 同源同版本（提交 `575c159ef4`，relay 上游 v1.4.284 + 8280 提交）。
 
 ---
 
-## 0. 现状核对（2026-11-02 实测）
+## 0. 现状核对（2026-12-01 实测）
 
 | 核对项 | 结果 |
 | --- | --- |
-| 代码基线 | `main @ c274069c07`（已合并上游 v1.4.246 及其后 2118 个提交），工作区干净 |
-| 部署编排 | `deploy/` 13 个文件齐全，`docker compose config` 语法通过 |
-| 镜像 | 本机已重建 `orca:relay`（243MB）/ `orca:auth`（172MB），版本 tag `orca:relay-v1.4.246` / `orca:auth-v1.4.246`，并已推送 SWR |
+| 代码基线 | `main @ 575c159ef4`（已合并上游 main `2785b8f474`，tag v1.4.284，8280 个提交），工作区干净 |
+| 部署编排 | `deploy/` 文件齐全，`docker compose config` 语法通过 |
+| 镜像 | `orca:relay` 重建（248MB，digest `sha256:2f966300…`），版本 tag `orca:relay-v1.4.284`，已推 SWR |
+| auth 镜像 | 本次无代码改动，沿用 `orca:auth-v1.4.246` |
+| 冒烟 | 新镜像起容器 `/health` 返回 200（combined + 不可达 JWKS 仍能启动，验证运行时依赖完整） |
 | 数据目录 | `deploy/data/{auth,relay}` 存在，SQLite + 签名密钥 + 交付存档可读 |
 | 本地容器 | `orca-relay-1` / `orca-auth-1` 已停止（演示验证完毕） |
 | 本地 `.env` | 仍是**演示配置**（`http://localhost:8080`），上服务器必须重新生成 |
@@ -40,17 +42,26 @@ compatibility」）。官方生产架构是 **director + cell 分离**，每个 
 
 ### 当前 fork-local 补丁
 
-| # | 文件 | 改动 | 解决的问题 |
-| --- | --- | --- | --- |
-| 1 | `cloud/apps/relay/src/host-session-registry.ts`（host hello 校验，约 1621 行） | combined 保留 `assignmentEpoch === 1` 短路，其余 epoch 走 `verifyCellAssignment` 查库 | 第二次 assign 起 epoch ≥ 2，被 `4409 wrong assignment epoch` 永久拒绝 → 客户端「无法创建中继配对代码」，且重试只会把 epoch 推更高 |
+**无**（2026-12-01 起）。合并上游 v1.4.284 时，上游在 `connections/host-session-registry.ts`
+用 `verifyCellAssignment({ allowUnassignedBootstrap: role === 'combined' })` 原生覆盖了自托管场景：
 
-回归用例：`cloud/apps/relay/src/relay.blackbox.test.ts` →
-`admits a combined control whose re-assigned epoch moved past 1`。
+- 库里没有 assignment 行 → 仅 `combined` 且 `assignmentEpoch === 1` 放行（首次配对）；
+- 有行 → 按 `cell_id + assignment_epoch` 校验（第二次起 epoch ≥ 2 也不会被 `4409 wrong assignment epoch` 拒绝）。
 
-> 这个改动**不是放宽校验**：原来 combined 对 epoch=1 完全不查库（任意 host 只要凑 epoch=1 就过），
-> 改后 epoch > 1 必须库里有匹配的 assignment 行；保留 epoch=1 短路只是为了不破坏上游 staging 用法与既有测试。
+原 fork 补丁（combined 对 epoch 1 短路 + 其余查库）与回归用例 `relay.blackbox.test.ts` 已随上游移除，
+不需要再维护。若后续合并后该行为回退（例如 `allowUnassignedBootstrap` 消失），按本表重新打补丁并登记在此。
 
-**合并上游后自检**：跑该用例 + `cd deploy && ./build.sh` 后确认 `grep -n "assignmentEpoch === 1" cloud/apps/relay/src/host-session-registry.ts` 仍带 `verifyCellAssignment` 兜底。
+**合并上游后自检**：`grep -n "allowUnassignedBootstrap" cloud/apps/relay/src/connections/host-session-registry.ts`
+应命中一行，且值绑定 `this.config.role === 'combined'`。
+
+### 构建链注意（2026-12-01，两处 Dockerfile.relay 适配）
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `ERR_PNPM_PATCH_NOT_FOUND: /app/patches/picomatch@4.0.7.patch` | 上游 `cloud/pnpm-workspace.yaml` 新增 `patchedDependencies` | 构建阶段与运行时阶段都 `COPY cloud/patches patches`（须在 `pnpm install` 前） |
+| `tsc` 报 `Cannot find module 'hono'/'jose'` + 大量 `implicitly has an 'any' type` | `COPY cloud/apps/relay apps/relay` 在 install 之后执行，会重建目标目录并冲掉 `node_modules` 软链 | 源码 COPY 全部提前到 `pnpm install` 之前 |
+
+副作用：依赖层不再能被源码变更复用，改一次源码就要重装依赖（本机约 1 分钟，可接受）。
 
 ### combined 下天然缺失的能力（知情即可，10 人规模不影响）
 
