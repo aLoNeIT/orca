@@ -11,7 +11,7 @@
 | --- | --- |
 | 代码基线 | `main @ 575c159ef4`（已合并上游 main `2785b8f474`，tag v1.4.284，8280 个提交），工作区干净 |
 | 部署编排 | `deploy/` 文件齐全，`docker compose config` 语法通过 |
-| 镜像 | `orca:relay` 重建（248MB，digest `sha256:2f966300…`），版本 tag `orca:relay-v1.4.284`，已推 SWR |
+| 镜像 | `orca:relay` 重建（248MB，SWR digest `sha256:faf9f0e1…`），版本 tag `orca:relay-v1.4.284` 与滚动 tag 均已推送 |
 | auth 镜像 | 本次无代码改动，沿用 `orca:auth-v1.4.246` |
 | 冒烟 | 新镜像起容器 `/health` 返回 200（combined + 不可达 JWKS 仍能启动，验证运行时依赖完整） |
 | 数据目录 | `deploy/data/{auth,relay}` 存在，SQLite + 签名密钥 + 交付存档可读 |
