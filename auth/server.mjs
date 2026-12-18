@@ -529,9 +529,13 @@ async function handleAuthApi(req, res, url) {
   return sendJson(res, 404, { error: 'not_found' })
 }
 
+// 桌面端仅凭 error=invalid_refresh_token 判定会话被撤销（isRefreshTokenRejected），
+// 用 OAuth 的 invalid_grant 会被当成网络错误，会话永远停在假 connected。
+const REFRESH_REJECTED = { error: 'invalid_refresh_token' }
+
 function handleRefresh(req, res, body, ip) {
   const claims = lib.verifyJwt(signingKey, body.refreshToken, { iss: cfg.publicUrl, typ: 'refresh' })
-  if (!claims) return sendJson(res, 401, { error: 'invalid_grant' })
+  if (!claims) return sendJson(res, 401, REFRESH_REJECTED)
 
   const family = lib.getFamily(db, claims.fam)
   const user = lib.getUserById(db, claims.sub)
@@ -543,7 +547,7 @@ function handleRefresh(req, res, body, ip) {
     user.disabled ||
     Number(claims.tv) !== Number(user.token_version)
   ) {
-    return sendJson(res, 401, { error: 'invalid_grant' })
+    return sendJson(res, 401, REFRESH_REJECTED)
   }
 
   const now = Date.now()
@@ -556,7 +560,7 @@ function handleRefresh(req, res, body, ip) {
     // 罕见路径（旧 token 重放 / 疑似窃取）：撤销整个 family
     lib.revokeFamily(db, family.id)
     lib.audit(db, user.email, 'auth.refresh_rejected', `family=${family.id} ip=${ip}`)
-    return sendJson(res, 401, { error: 'invalid_grant' })
+    return sendJson(res, 401, REFRESH_REJECTED)
   }
 
   const newJtiValue = lib.newJti()
